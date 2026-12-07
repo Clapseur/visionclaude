@@ -1,0 +1,76 @@
+name: Build unsigned iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "ClaudeVision/ios/**"
+      - ".github/workflows/ios-unsigned.yml"
+
+jobs:
+  build:
+    # macOS 26 (arm64) ships Xcode 26, which project.yml requests.
+    # If you hit SDK errors, fall back to: runs-on: macos-15 (Xcode 16.x)
+    runs-on: macos-26
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install xcodegen
+        run: brew install xcodegen
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcodegen --version
+
+      - name: Generate Xcode project
+        working-directory: ClaudeVision/ios
+        run: |
+          rm -rf ClaudeVision.xcodeproj
+          xcodegen generate
+
+      - name: Resolve SPM packages
+        working-directory: ClaudeVision/ios
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project ClaudeVision.xcodeproj \
+            -scheme ClaudeVision
+
+      - name: Build (no code signing)
+        working-directory: ClaudeVision/ios
+        run: |
+          xcodebuild build \
+            -project ClaudeVision.xcodeproj \
+            -scheme ClaudeVision \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$PWD/build" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            DEVELOPMENT_TEAM="" \
+            ONLY_ACTIVE_ARCH=NO
+
+      - name: Package Payload into .ipa
+        run: |
+          APP="ClaudeVision/ios/build/Build/Products/Release-iphoneos/ClaudeVision.app"
+          test -d "$APP"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP/Info.plist"
+          mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          cd out
+          zip -qry ../VisionClaude-unsigned.ipa Payload
+          cd ..
+          ls -lh VisionClaude-unsigned.ipa
+          shasum -a 256 VisionClaude-unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VisionClaude-unsigned-ipa
+          path: VisionClaude-unsigned.ipa
+          retention-days: 30
