@@ -9,9 +9,11 @@ on:
 
 jobs:
   build:
-    # macOS 26 (arm64) ships Xcode 26, which project.yml requests.
-    # If you hit SDK errors, fall back to: runs-on: macos-15 (Xcode 16.x)
-    runs-on: macos-26
+    # macOS 26 ships Xcode 26 (Swift 6.2). The Meta DAT 0.5.0 xcframework is
+    # built with Swift 6.2.3, so Xcode 16 (macos-15) cannot import it.
+    # Intel image: the arm64 macos-26 pool is chronically congested on the free
+    # tier and cancels jobs unacquired after ~15 min ("not acquired by Runner").
+    runs-on: macos-26-intel
     timeout-minutes: 45
 
     steps:
