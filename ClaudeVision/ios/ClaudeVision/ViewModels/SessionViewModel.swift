@@ -190,19 +190,35 @@ class SessionViewModel: ObservableObject {
     func connect() async {
         errorMessage = nil
 
-        // Try channel mode first (WebSocket -> Claude Code session)
-        bridge.mode = .channel
-        bridge.connectWebSocket()
-
-        // Also check health endpoint for status
+        // Ask the server what it speaks before choosing a transport.
+        // The standalone gateway answers {"mode":"gateway"} and wants REST;
+        // the Claude Code channel answers {"mode":"channel"} and wants the WS.
+        // Without this, gateway mode is unreachable: upstream hardcodes .channel,
+        // so sends go into a nil WebSocket and the UI spins forever.
+        var serverMode: String?
         do {
             let health = try await bridge.checkHealth()
-            if health.status == "ok" {
-                print("[Session] Channel server health OK")
-            }
+            serverMode = health.mode
+            print("[Session] Health OK, server mode: \(health.mode ?? "unset")")
         } catch {
             print("[Session] Health check failed (channel may still connect via WS): \(error.localizedDescription)")
         }
+
+        if serverMode == "gateway" {
+            bridge.disconnect()          // no WebSocket leg to maintain
+            bridge.mode = .gateway
+            bridge.isConnected = true
+            isConnected = true
+            state = .idle
+            try? AudioSessionManager.shared.configureForVoiceChat()
+            startActiveFrameSource()
+            print("[Session] Gateway mode (REST) — connected")
+            return
+        }
+
+        // Channel mode (WebSocket -> Claude Code session)
+        bridge.mode = .channel
+        bridge.connectWebSocket()
     }
 
     func disconnect() {
