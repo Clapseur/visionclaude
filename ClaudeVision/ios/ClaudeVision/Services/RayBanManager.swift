@@ -11,7 +11,11 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
     // MARK: - FrameSource Protocol
 
     @Published var latestFrame: Data?
+    /// Published copy, throttled: drives SwiftUI state, not the preview.
     @Published var latestImage: UIImage?
+    /// Every decoded frame, un-published. The camera preview pulls this from a
+    /// CADisplayLink, so SwiftUI does not re-render 30x/second for nothing.
+    var currentFrameImage: UIImage?
     @Published private(set) var isRunning: Bool = false
     @Published private(set) var connectionStatus: FrameSourceStatus = .disconnected
     @Published var frameCount: Int = 0
@@ -127,9 +131,11 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
         let selector = AutoDeviceSelector(wearables: wearables)
         self.deviceSelector = selector
 
-        // Stream at 30fps, high resolution (720x1280)
+        // HEVC, not raw. 720p30 raw is tens of MB/s and cannot cross Wi-Fi —
+        // that is exactly why the preview froze frame to frame. hvc1 is a few
+        // MB/s at the same resolution and frame rate.
         let config = StreamSessionConfig(
-            videoCodec: .raw,
+            videoCodec: .hvc1,
             resolution: .high,
             frameRate: 30
         )
@@ -178,21 +184,30 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
 
         // Video frames
         frameToken = session.videoFramePublisher.listen { [weak self] (videoFrame: VideoFrame) in
+            // Decode off the main thread. makeUIImage() at 30 fps on @MainActor
+            // is the second half of the stutter: every frame queued behind
+            // SwiftUI's re-render.
+            guard let uiImage = videoFrame.makeUIImage() else { return }
+            let now = Date()
+
             Task { @MainActor [weak self] in
                 guard let self else { return }
 
-                guard let uiImage = videoFrame.makeUIImage() else { return }
-
-                // Always update preview
-                self.latestImage = uiImage
+                // Preview: every frame for the UIImageView, every 4th for SwiftUI
+                self.currentFrameImage = uiImage
                 self.frameCount += 1
+                if self.frameCount % 4 == 0 { self.latestImage = uiImage }
 
                 // Throttle JPEG for Claude
-                let now = Date()
-                if now.timeIntervalSince(self.lastCaptureTime) >= self.frameInterval {
-                    self.lastCaptureTime = now
-                    if let jpegData = uiImage.jpegData(compressionQuality: self.jpegQuality) {
-                        self.latestFrame = jpegData
+                guard now.timeIntervalSince(self.lastCaptureTime) >= self.frameInterval else { return }
+                self.lastCaptureTime = now
+                let quality = self.jpegQuality
+
+                Task.detached(priority: .utility) {
+                    if let jpegData = uiImage.jpegData(compressionQuality: quality) {
+                        await MainActor.run { [weak self] in
+                            self?.latestFrame = jpegData
+                        }
                         print("[RayBan] Captured JPEG frame (\(jpegData.count) bytes)")
                     }
                 }

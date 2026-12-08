@@ -730,12 +730,11 @@ struct RayBanVideoView: UIViewRepresentable {
         }
 
         @objc private func updateFrame() {
-            guard let manager else { return }
-            // Read latestImage directly — UIKit image view swap is near-zero cost
-            Task { @MainActor in
-                if let image = manager.latestImage {
-                    self.imageView.image = image
-                }
+            guard let manager, let image = manager.currentFrameImage else { return }
+            // Already on the main thread (display link + set from main actor);
+            // no Task hop, no redundant assignment of the same frame.
+            if imageView.image !== image {
+                imageView.image = image
             }
         }
 
