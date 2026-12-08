@@ -353,9 +353,9 @@ class SessionViewModel: ObservableObject {
 
         // Prepend mode system prompt as context
         let modeContext = modeManager.activeMode.systemPrompt
-        let fullText = "[Mode: \(modeManager.activeMode.name)] \(modeContext)\n\nUser: \(text)"
+        var fullText = "[Mode: \(modeManager.activeMode.name)] \(modeContext)\n\nUser: \(text)"
 
-        // Grab latest frame
+        // Grab the sharpest image the active source can produce
         var image: Data?
         let source: String
         switch activeFrameSource {
@@ -363,8 +363,20 @@ class SessionViewModel: ObservableObject {
             image = cameraManager.consumeFrame()
             source = "iphone"
         case .rayBan:
-            image = rayBanManager.consumeFrame()
+            // Prefer a full-resolution still; a 720p video frame can't resolve
+            // small text or a distant QR code.
+            if let still = await rayBanManager.captureStillJPEG() {
+                image = still
+            } else {
+                image = rayBanManager.consumeFrame()
+            }
             source = "rayban"
+            // Decode any barcode/QR on-device and hand the payload to Claude as
+            // text, so a code too small for vision still works.
+            if let img = image, let code = rayBanManager.detectBarcode(in: img) {
+                fullText += "\n\n[On-device barcode detected: \(code)]"
+                print("[Session] Barcode decoded on glasses frame: \(code)")
+            }
         }
 
         if bridge.mode == .channel {

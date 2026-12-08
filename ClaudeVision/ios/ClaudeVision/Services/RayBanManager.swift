@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import UIKit
+import Vision
 import MWDATCore
 import MWDATCamera
 
@@ -30,6 +31,7 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
     private var stateToken: AnyListenerToken?
     private var frameToken: AnyListenerToken?
     private var errorToken: AnyListenerToken?
+    private var photoToken: AnyListenerToken?
     private var deviceMonitorTask: Task<Void, Never>?
     private var registrationTask: Task<Void, Never>?
 
@@ -263,6 +265,58 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
         return latestFrame
     }
 
+    /// Full-resolution still straight off the glasses camera.
+    /// A 720p video frame is fine for "what am I looking at", useless for small
+    /// text or a QR code across the room; the still sensor is many times sharper.
+    func captureStillJPEG(timeout: TimeInterval = 5.0) async -> Data? {
+        guard let session = streamSession else { return nil }
+
+        return await withCheckedContinuation { (cont: CheckedContinuation<Data?, Never>) in
+            let once = OnceGate()
+
+            photoToken = session.photoDataPublisher.listen { (photo: PhotoData) in
+                guard once.claim() else { return }
+                var data = photo.data
+                if photo.format == .heic, let img = UIImage(data: photo.data),
+                   let jpeg = img.jpegData(compressionQuality: 0.95) {
+                    data = jpeg
+                }
+                print("[RayBan] Still captured (\(data.count / 1024) KB)")
+                cont.resume(returning: data)
+            }
+
+            let asked = session.capturePhoto(format: .jpeg)
+            print("[RayBan] capturePhoto requested: \(asked)")
+            if !asked, once.claim() {
+                cont.resume(returning: nil)
+            }
+
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeout) {
+                if once.claim() {
+                    print("[RayBan] Still timed out after \(timeout)s")
+                    cont.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    /// On-device barcode/QR decode from the captured image (Vision, no network,
+    /// no model). Works even when the code is too small for the vision model.
+    func detectBarcode(in imageData: Data) -> String? {
+        guard let img = UIImage(data: imageData), let cg = img.cgImage else { return nil }
+        let request = VNDetectBarcodesRequest()
+        let handler = VNImageRequestHandler(cgImage: cg, orientation: .up, options: [:])
+        do {
+            try handler.perform([request])
+            for case let obs as VNBarcodeObservation in (request.results ?? []) {
+                if let payload = obs.payloadStringValue, !payload.isEmpty { return payload }
+            }
+        } catch {
+            print("[RayBan] barcode detect failed: \(error)")
+        }
+        return nil
+    }
+
     func cleanup() {
         stop()
         registrationTask?.cancel()
@@ -283,5 +337,20 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
         case .internalError: return "Internal SDK error. Restart app."
         @unknown default: return "Unknown glasses error."
         }
+    }
+}
+
+/// One-shot gate: exactly one of {publisher callback, timeout, immediate failure}
+/// gets to resume the continuation.
+final class OnceGate {
+    private var done = false
+    private let lock = NSLock()
+
+    func claim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if done { return false }
+        done = true
+        return true
     }
 }
